@@ -1,0 +1,83 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build & Sign RifeFSRVideoEnhancer-Android.apk
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.8"
+
+      - name: Generate Release Keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore app/release.keystore \
+            -storepass rifefsr123456 \
+            -keypass rifefsr123456 \
+            -alias rifefsr \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=RifeFSRVideoEnhancer, OU=Mobile, O=RifeFSR, L=Taipei, ST=Taiwan, C=TW"
+
+      - name: Build Signed Release APK
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk RifeFSRVideoEnhancer-Android.apk
+          ls -lh RifeFSRVideoEnhancer-Android.apk
+
+      - name: Verify Signed APK
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/apksigner" verify --verbose RifeFSRVideoEnhancer-Android.apk
+          unzip -l RifeFSRVideoEnhancer-Android.apk | grep -q "assets/rife_flownet.onnx"
+          unzip -l RifeFSRVideoEnhancer-Android.apk | grep -q "lib/arm64-v8a/libonnxruntime.so"
+
+      - name: Upload APK Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RifeFSRVideoEnhancer-Android-APK
+          path: RifeFSRVideoEnhancer-Android.apk
+          if-no-files-found: error
+
+      - name: Publish APK to GitHub Releases
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.0.0"
+          NOTES="### RIFE v4.7 補幀 + AMD FSR 1.0 超分 Android App (.apk)
+          - **獨立開關與倍率選擇**：可單獨開啟 **RIFE v4.7 AI 補幀**（最高支援 **120 FPS**）、單獨開啟 **AMD FSR 1.0 超分**（**1.5x / 2.0x**），或同時開啟（自動依 **先原解析度 RIFE 補幀 → 後 AMD FSR 1.0 超分** 最佳化管線執行）。
+          - **硬體串流與原音軌保留**：透過 Android \`MediaCodec\` 硬體解編碼 + \`OpenGL ES 3.0\` GPU 著色器 + \`ONNX Runtime Android\` 逐幀串流處理，自動保留影片旋轉方向與原始音軌。
+          - **安裝方式**：於 Android 8.0+ 裝置直接下載 \`RifeFSRVideoEnhancer-Android.apk\` 點擊安裝即可（已完成 APK v2 正式簽名，支援 \`arm64-v8a\` 與 \`armeabi-v7a\`）。"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" RifeFSRVideoEnhancer-Android.apk --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" RifeFSRVideoEnhancer-Android.apk \
+              --title "RifeFSRVideoEnhancer Android v1.0.0 (.apk)" \
+              --notes "$NOTES" \
+              --latest
+          fi
