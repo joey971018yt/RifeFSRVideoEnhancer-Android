@@ -1,0 +1,580 @@
+package com.rifefsr.videoenhancer.engine
+
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+
+class PipelineCancelToken {
+    private val cancelled = AtomicBoolean(false)
+    val isCancelled: Boolean get() = cancelled.get()
+    fun cancel() { cancelled.set(true) }
+}
+
+/**
+ * Streaming hardware-accelerated Android video pipeline:
+ *   MediaExtractor -> MediaCodec Hardware Decode (SurfaceTexture / OES)
+ *     -> Optional RIFE v4.7 (ONNX Runtime flow + OpenGL ES 3.0 full-res warp & blend at native res)
+ *     -> Optional AMD FSR 1.0 (OpenGL ES 3.0 EASU + RCAS super-resolution)
+ *     -> MediaCodec Hardware Encode (HEVC / H.264 Input Surface) -> MediaMuxer (with interleaved audio passthrough)
+ */
+object VideoEnhancementPipeline {
+
+    suspend fun processVideo(
+        context: Context,
+        metadata: VideoMetadata,
+        options: EnhancementOptions,
+        cancelToken: PipelineCancelToken,
+        onProgress: (ProcessingProgress) -> Unit
+    ): EnhancementResult = withContext(Dispatchers.Default) {
+        if (!options.isAnyEnabled) {
+            throw EnhancementException("請至少開啟「RIFE 補幀」或「AMD FSR 1.0 超分」。")
+        }
+        if (options.enableRife && EnhancementOptions.validMultipliers(metadata.nominalFps).isEmpty()) {
+            throw EnhancementException(
+                String.format(
+                    "原影片幀率已達 %.1f FPS，2x 補幀將超過 120 FPS 上限。可單獨開啟超分處理。",
+                    metadata.nominalFps
+                )
+            )
+        }
+        runSynchronousPipeline(context, metadata, options, cancelToken, onProgress)
+    }
+
+    private fun selectVideoEncoderCodec(width: Int, height: Int, fps: Double): Pair<String, MediaCodec> {
+        val candidates = listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)
+        val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+
+        for (mime in candidates) {
+            for (info in codecList.codecInfos) {
+                if (!info.isEncoder) continue
+                if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+                val caps = try {
+                    info.getCapabilitiesForType(mime)?.videoCapabilities
+                } catch (_: Exception) {
+                    null
+                }
+                if (caps != null && caps.isSizeSupported(width, height)) {
+                    try {
+                        return Pair(mime, MediaCodec.createByCodecName(info.name))
+                    } catch (_: Exception) {
+                        // Try next encoder
+                    }
+                }
+            }
+        }
+
+        // Fallback to platform default encoder by MIME
+        for (mime in candidates) {
+            try {
+                return Pair(mime, MediaCodec.createEncoderByType(mime))
+            } catch (_: Exception) {}
+        }
+
+        throw EnhancementException(
+            "目標輸出解析度 (${width}×${height}) 超出此裝置硬體編碼器上限，請改選 1.5x 或關閉超分。"
+        )
+    }
+
+    private fun runSynchronousPipeline(
+        context: Context,
+        metadata: VideoMetadata,
+        options: EnhancementOptions,
+        cancelToken: PipelineCancelToken,
+        onProgress: (ProcessingProgress) -> Unit
+    ): EnhancementResult {
+        val startNs = System.nanoTime()
+        val rifeMult = options.effectiveRifeMultiplier(metadata.nominalFps)
+        val runRife = options.enableRife && rifeMult >= 2
+        val runFsr = options.enableFsr
+
+        val inW = metadata.rawWidth
+        val inH = metadata.rawHeight
+        val (outW, outH) = options.outputRawDimensions(inW, inH)
+        val outFps = options.outputFps(metadata.nominalFps)
+
+        val outDir = File(context.cacheDir, "enhanced").apply { mkdirs() }
+        val outputFile = File(outDir, "Enhanced_${System.currentTimeMillis()}.mp4")
+        if (outputFile.exists()) outputFile.delete()
+
+        var videoExtractor: MediaExtractor? = null
+        var audioExtractor: MediaExtractor? = null
+        var decoder: MediaCodec? = null
+        var encoder: MediaCodec? = null
+        var encoderInputSurface: Surface? = null
+        var decoderSurface: Surface? = null
+        var surfaceTexture: SurfaceTexture? = null
+        var frameThread: HandlerThread? = null
+        var glCtx: GlEnhancerContext? = null
+        var rifeRunner: RifeOnnxRunner? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+
+        try {
+            if (runRife) {
+                rifeRunner = RifeOnnxRunner(context)
+            }
+
+            // 1. Setup Video & Audio Extractors
+            videoExtractor = MediaExtractor().apply { setDataSource(context, metadata.uri, null) }
+            var videoTrackIndex = -1
+            var videoInputFormat: MediaFormat? = null
+            var audioTrackSourceIndex = -1
+            var audioInputFormat: MediaFormat? = null
+
+            for (i in 0 until videoExtractor.trackCount) {
+                val fmt = videoExtractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("video/") && videoTrackIndex < 0) {
+                    videoTrackIndex = i
+                    videoInputFormat = fmt
+                } else if (mime.startsWith("audio/") && audioTrackSourceIndex < 0) {
+                    audioTrackSourceIndex = i
+                    audioInputFormat = fmt
+                }
+            }
+            if (videoTrackIndex < 0 || videoInputFormat == null) {
+                throw EnhancementException("找不到影片視訊軌道。")
+            }
+            videoExtractor.selectTrack(videoTrackIndex)
+
+            if (audioTrackSourceIndex >= 0 && audioInputFormat != null) {
+                audioExtractor = MediaExtractor().apply {
+                    setDataSource(context, metadata.uri, null)
+                    selectTrack(audioTrackSourceIndex)
+                }
+            }
+
+            // 2. Setup Hardware Video Encoder + Input Surface
+            val (encoderMime, createdEncoder) = selectVideoEncoderCodec(outW, outH, outFps)
+            encoder = createdEncoder
+            val rawBitrate = (outW.toDouble() * outH.toDouble() * min(outFps, 120.0) * 0.10).roundToInt()
+            val targetBitrate = rawBitrate.coerceIn(8_000_000, 100_000_000)
+
+            val encFormat = MediaFormat.createVideoFormat(encoderMime, outW, outH).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, targetBitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, max(1, outFps.roundToInt()))
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            try {
+                encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                throw EnhancementException(
+                    "目標輸出解析度 (${outW}×${outH}) 或幀率 (${outFps.roundToInt()} FPS) 超出此裝置硬體編碼器上限。",
+                    e
+                )
+            }
+            encoderInputSurface = encoder.createInputSurface()
+            encoder.start()
+
+            // 3. Setup OpenGL ES 3.0 + EGL14 Context attached to Encoder Surface
+            glCtx = GlEnhancerContext(
+                encoderInputSurface = encoderInputSurface,
+                inputWidth = inW,
+                inputHeight = inH,
+                outputWidth = outW,
+                outputHeight = outH,
+                enableRife = runRife,
+                enableFsr = runFsr
+            )
+
+            // 4. Setup SurfaceTexture on Dedicated HandlerThread & Hardware Video Decoder
+            frameThread = HandlerThread("DecoderFrameSync").apply { start() }
+            val frameSyncLock = Object()
+            var frameAvailable = false
+
+            surfaceTexture = SurfaceTexture(glCtx.oesTextureId).apply {
+                setDefaultBufferSize(inW, inH)
+                setOnFrameAvailableListener({
+                    synchronized(frameSyncLock) {
+                        frameAvailable = true
+                        frameSyncLock.notifyAll()
+                    }
+                }, Handler(frameThread.looper))
+            }
+            decoderSurface = Surface(surfaceTexture)
+
+            val inputMime = videoInputFormat.getString(MediaFormat.KEY_MIME)
+                ?: throw EnhancementException("影片格式無效。")
+            // Clear rotation key so decoder outputs raw buffer pixels matching our MediaMuxer orientation hint
+            if (videoInputFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                videoInputFormat.setInteger(MediaFormat.KEY_ROTATION, 0)
+            }
+            decoder = MediaCodec.createDecoderByType(inputMime)
+            decoder.configure(videoInputFormat, decoderSurface, null, 0)
+            decoder.start()
+
+            // 5. Setup MediaMuxer (starts automatically when encoder emits INFO_OUTPUT_FORMAT_CHANGED)
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            if (metadata.rotationDegrees != 0) {
+                muxer.setOrientationHint(metadata.rotationDegrees)
+            }
+            var muxerVideoTrack = -1
+            var muxerAudioTrack = -1
+            var audioEof = (audioExtractor == null)
+            val audioCopyBuf = ByteBuffer.allocateDirect(512 * 1024)
+            val audioBufInfo = MediaCodec.BufferInfo()
+
+            fun pumpAudioUpTo(maxPtsUs: Long) {
+                val aExt = audioExtractor ?: return
+                if (!muxerStarted || muxerAudioTrack < 0 || audioEof) return
+                while (true) {
+                    val sampleTime = aExt.sampleTime
+                    if (sampleTime < 0L) {
+                        audioEof = true
+                        break
+                    }
+                    if (maxPtsUs >= 0L && sampleTime > maxPtsUs) {
+                        break
+                    }
+                    audioCopyBuf.clear()
+                    val sampleSize = aExt.readSampleData(audioCopyBuf, 0)
+                    if (sampleSize < 0) {
+                        audioEof = true
+                        break
+                    }
+                    audioBufInfo.offset = 0
+                    audioBufInfo.size = sampleSize
+                    audioBufInfo.presentationTimeUs = sampleTime
+                    audioBufInfo.flags = if ((aExt.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
+                    muxer.writeSampleData(muxerAudioTrack, audioCopyBuf, audioBufInfo)
+                    if (!aExt.advance()) {
+                        audioEof = true
+                        break
+                    }
+                }
+            }
+
+            val encOutInfo = MediaCodec.BufferInfo()
+            fun drainEncoder(endOfStream: Boolean) {
+                if (endOfStream) {
+                    encoder.signalEndOfInputStream()
+                }
+                var eosIdleAttempts = 0
+                while (true) {
+                    val timeoutUs = if (endOfStream) 10_000L else 0L
+                    val outIdx = encoder.dequeueOutputBuffer(encOutInfo, timeoutUs)
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                            if (!endOfStream) break
+                            eosIdleAttempts++
+                            if (eosIdleAttempts > 300) break
+                        }
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            eosIdleAttempts = 0
+                            if (!muxerStarted) {
+                                muxerVideoTrack = muxer.addTrack(encoder.outputFormat)
+                                if (audioInputFormat != null && audioExtractor != null) {
+                                    try {
+                                        muxerAudioTrack = muxer.addTrack(audioInputFormat)
+                                    } catch (_: Exception) {
+                                        // Skip incompatible audio track instead of failing whole export
+                                        muxerAudioTrack = -1
+                                        audioEof = true
+                                    }
+                                }
+                                muxer.start()
+                                muxerStarted = true
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            eosIdleAttempts = 0
+                            val encodedData = encoder.getOutputBuffer(outIdx)
+                            if (encodedData != null && encOutInfo.size > 0 && (encOutInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                if (muxerStarted && muxerVideoTrack >= 0) {
+                                    encodedData.position(encOutInfo.offset)
+                                    encodedData.limit(encOutInfo.offset + encOutInfo.size)
+                                    muxer.writeSampleData(muxerVideoTrack, encodedData, encOutInfo)
+                                    pumpAudioUpTo(encOutInfo.presentationTimeUs)
+                                }
+                            }
+                            encoder.releaseOutputBuffer(outIdx, false)
+                            if ((encOutInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. Decoder pull helper -> captures next decoded frame into `targetFbo`, returns PTS in microseconds or null on EOS
+            val decOutInfo = MediaCodec.BufferInfo()
+            var extractorEof = false
+            var decoderEof = false
+            val stMatrix = FloatArray(16)
+
+            fun decodeNextFrameInto(targetFbo: GlEnhancerContext.FboTarget): Long? {
+                if (decoderEof) return null
+                while (true) {
+                    if (cancelToken.isCancelled) throw EnhancementCancelledException()
+
+                    // Feed input packets to hardware decoder
+                    if (!extractorEof) {
+                        val inIdx = decoder.dequeueInputBuffer(5_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = decoder.getInputBuffer(inIdx)!!
+                            val sampleSize = videoExtractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                extractorEof = true
+                            } else {
+                                val ptsUs = videoExtractor.sampleTime
+                                decoder.queueInputBuffer(inIdx, 0, sampleSize, ptsUs, 0)
+                                videoExtractor.advance()
+                            }
+                        }
+                    }
+
+                    val outIdx = decoder.dequeueOutputBuffer(decOutInfo, 10_000L)
+                    if (outIdx >= 0) {
+                        val isEos = (decOutInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val hasFrame = decOutInfo.size > 0
+                        val ptsUs = decOutInfo.presentationTimeUs
+
+                        if (hasFrame) {
+                            synchronized(frameSyncLock) { frameAvailable = false }
+                            decoder.releaseOutputBuffer(outIdx, true)
+
+                            // Await SurfaceTexture frame arrival
+                            synchronized(frameSyncLock) {
+                                val deadline = System.currentTimeMillis() + 5_000L
+                                while (!frameAvailable) {
+                                    val rem = deadline - System.currentTimeMillis()
+                                    if (rem <= 0L) {
+                                        throw EnhancementException("等待硬體解碼畫面逾時。")
+                                    }
+                                    frameSyncLock.wait(rem)
+                                }
+                                frameAvailable = false
+                            }
+
+                            surfaceTexture.updateTexImage()
+                            surfaceTexture.getTransformMatrix(stMatrix)
+                            glCtx.captureOesToTarget(stMatrix, targetFbo)
+                            if (isEos) decoderEof = true
+                            return ptsUs
+                        } else {
+                            decoder.releaseOutputBuffer(outIdx, false)
+                            if (isEos) {
+                                decoderEof = true
+                                return null
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Output Frame Submission Helper with Monotonic PTS & Live Progress Reporting
+            val estTotalOutFrames = if (runRife) {
+                max(1, (metadata.estimatedFrameCount - 1) * rifeMult + 1)
+            } else {
+                max(1, metadata.estimatedFrameCount)
+            }
+            val stageText = options.pipelineSummary(metadata)
+            var writtenFrames = 0
+            var lastSubmittedPtsUs = -1L
+
+            fun submitRenderedEncoderFrame(desiredPtsUs: Long) {
+                var ptsUs = max(0L, desiredPtsUs)
+                if (lastSubmittedPtsUs >= 0L && ptsUs <= lastSubmittedPtsUs) {
+                    ptsUs = lastSubmittedPtsUs + 100L
+                }
+                glCtx.swapEncoderSurface(ptsUs)
+                drainEncoder(endOfStream = false)
+
+                lastSubmittedPtsUs = ptsUs
+                writtenFrames++
+
+                if (writtenFrames == 1 || writtenFrames % 3 == 0 || writtenFrames >= estTotalOutFrames) {
+                    val elapsedSec = max(0.001, (System.nanoTime() - startNs) / 1e9)
+                    val speedFps = writtenFrames.toDouble() / elapsedSec
+                    val frac = min(0.99f, writtenFrames.toFloat() / max(1, estTotalOutFrames).toFloat())
+                    onProgress(
+                        ProcessingProgress(
+                            fractionCompleted = frac,
+                            processedOutputFrames = writtenFrames,
+                            estimatedTotalOutputFrames = estTotalOutFrames,
+                            currentProcessingFps = speedFps,
+                            stageDescription = stageText
+                        )
+                    )
+                }
+            }
+
+            fun emitKeyframe(sourceTarget: GlEnhancerContext.FboTarget, ptsUs: Long) {
+                if (runFsr) {
+                    glCtx.renderFsr1ToEncoderSurface(sourceTarget)
+                } else {
+                    glCtx.renderBlitToEncoderSurface(sourceTarget)
+                }
+                submitRenderedEncoderFrame(ptsUs)
+            }
+
+            // 8. Execute Selected Pipeline Mode
+            if (!runRife) {
+                // Mode A: AMD FSR 1.0 Super-Resolution Only
+                while (true) {
+                    if (cancelToken.isCancelled) throw EnhancementCancelledException()
+                    val ptsUs = decodeNextFrameInto(glCtx.frame0Target) ?: break
+                    emitKeyframe(glCtx.frame0Target, ptsUs)
+                }
+            } else {
+                // Mode B (RIFE Only) & Mode C (RIFE Interpolation First -> AMD FSR 1.0 Super-Resolution Second)
+                val runner = rifeRunner ?: throw EnhancementException("找不到 RIFE 模型引擎。")
+                var prevTarget = glCtx.frame0Target
+                var currTarget = glCtx.frame1Target ?: throw EnhancementException("無法配置雙幀 GPU 緩衝區。")
+
+                val smallBytes = RifeOnnxRunner.GRID_SIZE * RifeOnnxRunner.GRID_SIZE * 4
+                var smallBufPrev = ByteBuffer.allocateDirect(smallBytes).order(ByteOrder.nativeOrder())
+                var smallBufCurr = ByteBuffer.allocateDirect(smallBytes).order(ByteOrder.nativeOrder())
+
+                val firstPtsUs = decodeNextFrameInto(prevTarget)
+                    ?: throw EnhancementException("無法解碼第一幀視訊畫面。")
+                var prevPtsUs = firstPtsUs
+                glCtx.downsampleAndReadRgba(prevTarget, smallBufPrev)
+
+                while (true) {
+                    if (cancelToken.isCancelled) throw EnhancementCancelledException()
+                    val currPtsUs = decodeNextFrameInto(currTarget) ?: break
+                    val deltaUs = currPtsUs - prevPtsUs
+
+                    // Skip corrupt non-advancing source timestamps gracefully
+                    if (deltaUs <= 0L) {
+                        continue
+                    }
+
+                    // Sub-frame k = 0: Emit original frame `prevTarget` (upscaled via FSR 1.0 if enabled)
+                    emitKeyframe(prevTarget, prevPtsUs)
+
+                    // Downsample `currTarget` once to 384x384 for all intermediate timesteps in this pair
+                    glCtx.downsampleAndReadRgba(currTarget, smallBufCurr)
+                    val isHardSceneCut = RifeOnnxRunner.isSceneCut(smallBufPrev, smallBufCurr)
+
+                    // Sub-frames k = 1 ..< rifeMult
+                    for (k in 1 until rifeMult) {
+                        if (cancelToken.isCancelled) throw EnhancementCancelledException()
+
+                        val offsetUs = (deltaUs.toDouble() * k.toDouble() / rifeMult.toDouble()).roundToLong()
+                        val subPtsUs = prevPtsUs + offsetUs
+                        if (subPtsUs <= prevPtsUs || subPtsUs >= currPtsUs) continue
+
+                        val t = k.toFloat() / rifeMult.toFloat()
+                        if (isHardSceneCut) {
+                            val chosenTarget = if (t < 0.5f) prevTarget else currTarget
+                            emitKeyframe(chosenTarget, subPtsUs)
+                        } else {
+                            val pred = runner.predictFlow(smallBufPrev, smallBufCurr, t)
+                            glCtx.uploadRifeFlowAndMask(pred.flowUv, pred.blendMask)
+
+                            if (runFsr && glCtx.warpedNativeTarget != null) {
+                                // Step 1: Full-resolution RIFE backward warp & blend at native resolution
+                                glCtx.renderRifeWarpBlend(prevTarget, currTarget, glCtx.warpedNativeTarget)
+                                // Step 2: AMD FSR 1.0 (EASU + RCAS) super-resolution on the interpolated frame
+                                glCtx.renderFsr1ToEncoderSurface(glCtx.warpedNativeTarget)
+                            } else {
+                                // RIFE-only: warp & blend directly to encoder surface
+                                glCtx.renderRifeWarpBlend(prevTarget, currTarget, targetFbo = null)
+                            }
+                            submitRenderedEncoderFrame(subPtsUs)
+                        }
+                    }
+
+                    // Advance sliding window & ping-pong both GPU FBO targets and 384x384 RGBA buffers!
+                    prevPtsUs = currPtsUs
+                    val tmpTarget = prevTarget
+                    prevTarget = currTarget
+                    currTarget = tmpTarget
+
+                    val tmpSmall = smallBufPrev
+                    smallBufPrev = smallBufCurr
+                    smallBufCurr = tmpSmall
+                }
+
+                // Emit the final source frame
+                if (!cancelToken.isCancelled) {
+                    emitKeyframe(prevTarget, prevPtsUs)
+                }
+            }
+
+            if (writtenFrames == 0) {
+                throw EnhancementException("未成功編碼任何視訊幀。")
+            }
+
+            // 9. Flush Encoder & Drain Any Remaining Audio Samples
+            drainEncoder(endOfStream = true)
+            pumpAudioUpTo(maxPtsUs = -1L)
+
+            if (muxerStarted) {
+                muxer.stop()
+                muxerStarted = false
+            }
+
+            val totalElapsedSec = max(0.01, (System.nanoTime() - startNs) / 1e9)
+            val (dispOutW, dispOutH) = options.outputDisplayDimensions(metadata.displayWidth, metadata.displayHeight)
+            val fileSize = outputFile.length()
+
+            onProgress(
+                ProcessingProgress(
+                    fractionCompleted = 1.0f,
+                    processedOutputFrames = writtenFrames,
+                    estimatedTotalOutputFrames = writtenFrames,
+                    currentProcessingFps = writtenFrames.toDouble() / totalElapsedSec,
+                    stageDescription = "處理完成"
+                )
+            )
+
+            return EnhancementResult(
+                outputFile = outputFile,
+                outputDisplayWidth = dispOutW,
+                outputDisplayHeight = dispOutH,
+                outputFps = outFps,
+                totalFramesWritten = writtenFrames,
+                elapsedSeconds = totalElapsedSec,
+                fileSizeBytes = fileSize
+            )
+        } catch (e: Throwable) {
+            try { outputFile.delete() } catch (_: Exception) {}
+            if (e is EnhancementCancelledException || e is EnhancementException) {
+                throw e
+            }
+            throw EnhancementException("影片處理失敗：${e.localizedMessage ?: e.javaClass.simpleName}", e)
+        } finally {
+            try { if (muxerStarted) muxer?.stop() } catch (_: Exception) {}
+            try { muxer?.release() } catch (_: Exception) {}
+            try { decoder?.stop() } catch (_: Exception) {}
+            try { decoder?.release() } catch (_: Exception) {}
+            try { encoder?.stop() } catch (_: Exception) {}
+            try { encoder?.release() } catch (_: Exception) {}
+            try { decoderSurface?.release() } catch (_: Exception) {}
+            try { surfaceTexture?.release() } catch (_: Exception) {}
+            try { frameThread?.quitSafely() } catch (_: Exception) {}
+            try { glCtx?.close() } catch (_: Exception) {}
+            try { encoderInputSurface?.release() } catch (_: Exception) {}
+            try { rifeRunner?.close() } catch (_: Exception) {}
+            try { videoExtractor?.release() } catch (_: Exception) {}
+            try { audioExtractor?.release() } catch (_: Exception) {}
+        }
+    }
+}
