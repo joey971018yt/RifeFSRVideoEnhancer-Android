@@ -11,10 +11,12 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.rifefsr.videoenhancer.engine.BitratePreset
 import com.rifefsr.videoenhancer.engine.EnhancementCancelledException
 import com.rifefsr.videoenhancer.engine.EnhancementOptions
 import com.rifefsr.videoenhancer.engine.EnhancementResult
 import com.rifefsr.videoenhancer.engine.FsrScaleOption
+import com.rifefsr.videoenhancer.engine.HdrDeviceCapabilities
 import com.rifefsr.videoenhancer.engine.PipelineCancelToken
 import com.rifefsr.videoenhancer.engine.ProcessingProgress
 import com.rifefsr.videoenhancer.engine.VideoEnhancementPipeline
@@ -29,10 +31,12 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import kotlin.math.roundToInt
 
 data class EnhancerUiState(
     val sourceMetadata: VideoMetadata? = null,
     val options: EnhancementOptions = EnhancementOptions(),
+    val deviceHdrCapabilities: HdrDeviceCapabilities? = null,
     val isLoadingSource: Boolean = false,
     val isProcessing: Boolean = false,
     val progress: ProcessingProgress? = null,
@@ -61,6 +65,13 @@ class EnhancerViewModel(application: Application) : AndroidViewModel(application
 
     private var cancelToken: PipelineCancelToken? = null
 
+    init {
+        viewModelScope.launch {
+            val caps = withContext(Dispatchers.Default) { HdrDeviceCapabilities.probe() }
+            _uiState.update { it.copy(deviceHdrCapabilities = caps) }
+        }
+    }
+
     fun onVideoSelected(uri: Uri) {
         val app = getApplication<Application>()
         _uiState.update { it.copy(isLoadingSource = true, errorMessage = null, statusBanner = null) }
@@ -77,12 +88,18 @@ class EnhancerViewModel(application: Application) : AndroidViewModel(application
 
                 _uiState.update { state ->
                     val validMults = EnhancementOptions.validMultipliers(meta.nominalFps)
-                    val adjustedOpts = when {
+                    val rifeAdjusted = when {
                         validMults.isEmpty() -> state.options.copy(enableRife = false)
                         !validMults.contains(state.options.rifeMultiplier) -> {
                             state.options.copy(rifeMultiplier = validMults.last())
                         }
                         else -> state.options
+                    }
+                    val adjustedOpts = if (!rifeAdjusted.hasUserEditedCustomBitrate) {
+                        val recMed = rifeAdjusted.recommendedBitrates(meta).mediumMbps
+                        rifeAdjusted.copy(customBitrateMbps = recMed)
+                    } else {
+                        rifeAdjusted
                     }
                     state.copy(
                         sourceMetadata = meta,
@@ -118,6 +135,45 @@ class EnhancerViewModel(application: Application) : AndroidViewModel(application
 
     fun setFsrScale(scale: FsrScaleOption) {
         _uiState.update { it.copy(options = it.options.copy(fsrScale = scale), errorMessage = null) }
+    }
+
+    fun setEnableHdr10BitPipeline(enabled: Boolean) {
+        _uiState.update {
+            it.copy(options = it.options.copy(enableHdr10BitPipeline = enabled), errorMessage = null)
+        }
+    }
+
+    fun setBitratePreset(preset: BitratePreset) {
+        _uiState.update { state ->
+            val updatedOptions = if (preset == BitratePreset.CUSTOM && !state.options.hasUserEditedCustomBitrate) {
+                val recMed = state.options.recommendedBitrates(state.sourceMetadata).mediumMbps
+                state.options.copy(
+                    bitratePreset = preset,
+                    customBitrateMbps = recMed
+                )
+            } else {
+                state.options.copy(bitratePreset = preset)
+            }
+            state.copy(options = updatedOptions, errorMessage = null)
+        }
+    }
+
+    fun setCustomBitrateMbps(mbps: Float) {
+        val clamped = mbps.coerceIn(
+            EnhancementOptions.MIN_CUSTOM_BITRATE_MBPS,
+            EnhancementOptions.MAX_CUSTOM_BITRATE_MBPS
+        )
+        val rounded = (clamped * 10f).roundToInt() / 10f
+        _uiState.update {
+            it.copy(
+                options = it.options.copy(
+                    bitratePreset = BitratePreset.CUSTOM,
+                    customBitrateMbps = rounded,
+                    hasUserEditedCustomBitrate = true
+                ),
+                errorMessage = null
+            )
+        }
     }
 
     fun startEnhancement() {

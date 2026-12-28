@@ -1,6 +1,7 @@
 package com.rifefsr.videoenhancer
 
 import android.Manifest
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -55,6 +56,16 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Request HDR window color mode when previewing an HDR output video
+                val previewIsHdr = uiState.result?.isHdrOutput == true
+                LaunchedEffect(previewIsHdr) {
+                    window.colorMode = if (previewIsHdr) {
+                        ActivityInfo.COLOR_MODE_HDR
+                    } else {
+                        ActivityInfo.COLOR_MODE_DEFAULT
+                    }
+                }
+
                 val galleryPicker = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.PickVisualMedia()
                 ) { uri ->
@@ -83,10 +94,13 @@ class MainActivity : ComponentActivity() {
                     onPickFromFiles = {
                         filePicker.launch(arrayOf("video/*"))
                     },
+                    onToggleHdr10Bit = vm::setEnableHdr10BitPipeline,
                     onToggleRife = vm::setEnableRife,
                     onSelectRifeMultiplier = vm::setRifeMultiplier,
                     onToggleFsr = vm::setEnableFsr,
                     onSelectFsrScale = vm::setFsrScale,
+                    onSelectBitratePreset = vm::setBitratePreset,
+                    onChangeCustomBitrateMbps = vm::setCustomBitrateMbps,
                     onStartEnhancement = vm::startEnhancement,
                     onCancelEnhancement = vm::cancelEnhancement,
                     onSaveToGallery = {
