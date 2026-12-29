@@ -66,18 +66,32 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="v1.0.0"
-          NOTES="### RIFE v4.7 補幀 + AMD FSR 1.0 超分 Android App (.apk)
-          - **獨立開關與倍率選擇**：可單獨開啟 **RIFE v4.7 AI 補幀**（最高支援 **120 FPS**）、單獨開啟 **AMD FSR 1.0 超分**（**1.5x / 2.0x**），或同時開啟（自動依 **先原解析度 RIFE 補幀 → 後 AMD FSR 1.0 超分** 最佳化管線執行）。
-          - **硬體串流與原音軌保留**：透過 Android \`MediaCodec\` 硬體解編碼 + \`OpenGL ES 3.0\` GPU 著色器 + \`ONNX Runtime Android\` 逐幀串流處理，自動保留影片旋轉方向與原始音軌。
-          - **安裝方式**：於 Android 8.0+ 裝置直接下載 \`RifeFSRVideoEnhancer-Android.apk\` 點擊安裝即可（已完成 APK v2 正式簽名，支援 \`arm64-v8a\` 與 \`armeabi-v7a\`）。"
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
+          if [ -z "$VERSION_NAME" ]; then
+            echo "Failed to parse versionName from app/build.gradle.kts" >&2
+            exit 1
+          fi
+          TAG="v${VERSION_NAME}"
+          NOTES="### RifeFSRVideoEnhancer Android ${TAG} (.apk)
+
+          #### 本版更新內容
+          - **10-bit HDR 端到端管線支援**：支援 HEVC Main10 / HDR10 / HDR10+ / HLG（Dolby Vision 自動退回 HEVC 基礎層處理），升級 EGL14 / OpenGL ES 3.0 \`RGB10_A2\` 與 \`BT.2020 PQ/HLG\` 色彩空間、10-bit YUV 轉換矩陣與 GPU PQ/HLG → BT.709 SDR 色調映射，並保留輸出 MP4 HDR 色彩中繼資料。
+          - **匯入影片格式狀態欄**：常駐顯示匯入影片的解析度、幀率、色彩格式／HDR 類型、編碼與音軌資訊。
+          - **自訂輸出碼率控制**：提供動態推薦值「**低**」「**中**」「**高**」與「**自訂**」模式（支援滑桿與數字鍵盤輸入），自動依硬體編碼器範圍限制並即時顯示預估輸出檔案大小。
+          - **修復處理後無聲音問題**：強化 MP4 音軌直通檢查，不支援格式自動轉碼為 AAC-LC，修正負 PTS 導致音軌提前結束的問題，並於無法保留音軌時顯示提示訊息。
+
+          #### 核心功能
+          - **獨立開關與倍率選擇**：可單獨開啟 **RIFE v4.7 AI 補幀**（最高支援 **120 FPS**）、單獨開啟 **AMD FSR 1.0 超分**（**1.5x / 2.0x**），或同時開啟（依 **先原解析度 RIFE 補幀 → 後 AMD FSR 1.0 超分** 執行）。
+          - **硬體串流架構**：透過 Android \`MediaCodec\` 硬體解編碼 + \`OpenGL ES 3.0\` GPU 著色器 + \`ONNX Runtime Android\` 逐幀串流處理，自動保留影片旋轉方向。
+          - **安裝方式**：於 Android 8.0+ 裝置直接下載 \`RifeFSRVideoEnhancer-Android.apk\` 點擊安裝即可（已完成 APK v2 簽名，支援 \`arm64-v8a\` 與 \`armeabi-v7a\`）。"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" RifeFSRVideoEnhancer-Android.apk --clobber
-            gh release edit "$TAG" --notes "$NOTES"
+            gh release edit "$TAG" --title "RifeFSRVideoEnhancer Android ${TAG} (.apk)" --notes "$NOTES"
           else
             gh release create "$TAG" RifeFSRVideoEnhancer-Android.apk \
-              --title "RifeFSRVideoEnhancer Android v1.0.0 (.apk)" \
+              --title "RifeFSRVideoEnhancer Android ${TAG} (.apk)" \
               --notes "$NOTES" \
+              --target "$GITHUB_SHA" \
               --latest
           fi
