@@ -484,7 +484,7 @@ object VideoEnhancementPipeline {
         if (outputFile.exists()) outputFile.delete()
 
         var videoExtractor: MediaExtractor? = null
-        var audioExtractor: MediaExtractor? = null
+        var preparedAudio: AudioTrackHelper.PreparedAudioSource? = null
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
         var encoderInputSurface: Surface? = null
@@ -525,10 +525,25 @@ object VideoEnhancementPipeline {
             videoExtractor.selectTrack(videoTrackIndex)
 
             if (audioTrackSourceIndex >= 0 && audioInputFormat != null) {
-                audioExtractor = MediaExtractor().apply {
-                    setDataSource(context, metadata.uri, null)
-                    selectTrack(audioTrackSourceIndex)
+                if (!AudioTrackHelper.canPassthroughAudioFormatToMp4(audioInputFormat)) {
+                    onProgress(
+                        ProcessingProgress(
+                            fractionCompleted = 0f,
+                            processedOutputFrames = 0,
+                            estimatedTotalOutputFrames = max(1, metadata.estimatedFrameCount),
+                            currentProcessingFps = 0.0,
+                            stageDescription = "正在將原音軌轉碼為相容 AAC 格式..."
+                        )
+                    )
                 }
+                preparedAudio = AudioTrackHelper.prepareForMp4Muxing(
+                    context = context,
+                    uri = metadata.uri,
+                    sourceAudioTrackIndex = audioTrackSourceIndex,
+                    sourceAudioFormat = audioInputFormat,
+                    tempDir = outDir,
+                    cancelToken = cancelToken
+                )
             }
 
             // 2 & 3. Setup Hardware Video Encoder + OpenGL ES 3.0 / EGL14 Context (10-bit HDR or 8-bit SDR)
@@ -576,20 +591,18 @@ object VideoEnhancementPipeline {
             }
             var muxerVideoTrack = -1
             var muxerAudioTrack = -1
-            var audioEof = (audioExtractor == null)
-            val audioCopyBuf = ByteBuffer.allocateDirect(512 * 1024)
+            var audioEof = (preparedAudio == null)
+            var audioCopyBuf = ByteBuffer.allocateDirect(preparedAudio?.maxBufferSize ?: (512 * 1024))
             val audioBufInfo = MediaCodec.BufferInfo()
+            var lastWrittenAudioPtsUs = -1L
+            var writtenAudioSamples = 0
 
             fun pumpAudioUpTo(maxPtsUs: Long) {
-                val aExt = audioExtractor ?: return
+                val aExt = preparedAudio?.extractor ?: return
                 if (!muxerStarted || muxerAudioTrack < 0 || audioEof) return
                 while (true) {
-                    val sampleTime = aExt.sampleTime
-                    if (sampleTime < 0L) {
-                        audioEof = true
-                        break
-                    }
-                    if (maxPtsUs >= 0L && sampleTime > maxPtsUs) {
+                    val rawSampleTime = aExt.sampleTime
+                    if (maxPtsUs >= 0L && rawSampleTime >= 0L && rawSampleTime > maxPtsUs) {
                         break
                     }
                     audioCopyBuf.clear()
@@ -598,15 +611,27 @@ object VideoEnhancementPipeline {
                         audioEof = true
                         break
                     }
+                    if (sampleSize == 0) {
+                        if (!aExt.advance()) {
+                            audioEof = true
+                            break
+                        }
+                        continue
+                    }
+                    audioCopyBuf.position(0)
+                    audioCopyBuf.limit(sampleSize)
+                    val ptsUs = AudioTrackHelper.normalizeAudioPtsUs(rawSampleTime, lastWrittenAudioPtsUs)
                     audioBufInfo.offset = 0
                     audioBufInfo.size = sampleSize
-                    audioBufInfo.presentationTimeUs = sampleTime
+                    audioBufInfo.presentationTimeUs = ptsUs
                     audioBufInfo.flags = if ((aExt.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
                         MediaCodec.BUFFER_FLAG_KEY_FRAME
                     } else {
                         0
                     }
                     muxer.writeSampleData(muxerAudioTrack, audioCopyBuf, audioBufInfo)
+                    lastWrittenAudioPtsUs = ptsUs
+                    writtenAudioSamples++
                     if (!aExt.advance()) {
                         audioEof = true
                         break
@@ -653,13 +678,42 @@ object VideoEnhancementPipeline {
                                 }
 
                                 muxerVideoTrack = muxer.addTrack(outFormat)
-                                if (audioInputFormat != null && audioExtractor != null) {
+                                val audioSrc = preparedAudio
+                                if (audioSrc != null) {
                                     try {
-                                        muxerAudioTrack = muxer.addTrack(audioInputFormat)
+                                        muxerAudioTrack = muxer.addTrack(audioSrc.format)
                                     } catch (_: Exception) {
-                                        // Skip incompatible audio track instead of failing whole export
-                                        muxerAudioTrack = -1
-                                        audioEof = true
+                                        // Retry once by transcoding passthrough audio into clean AAC-LC
+                                        if (!audioSrc.wasTranscoded && audioInputFormat != null && audioTrackSourceIndex >= 0) {
+                                            try { audioSrc.close() } catch (_: Exception) {}
+                                            val transcoded = AudioTrackHelper.transcodeToAacTempMp4(
+                                                context = context,
+                                                uri = metadata.uri,
+                                                sourceAudioTrackIndex = audioTrackSourceIndex,
+                                                sourceAudioFormat = audioInputFormat,
+                                                tempDir = outDir,
+                                                cancelToken = cancelToken
+                                            )
+                                            preparedAudio = transcoded
+                                            if (transcoded != null) {
+                                                if (transcoded.maxBufferSize > audioCopyBuf.capacity()) {
+                                                    audioCopyBuf = ByteBuffer.allocateDirect(transcoded.maxBufferSize)
+                                                }
+                                                try {
+                                                    muxerAudioTrack = muxer.addTrack(transcoded.format)
+                                                    audioEof = false
+                                                } catch (_: Exception) {
+                                                    muxerAudioTrack = -1
+                                                    audioEof = true
+                                                }
+                                            } else {
+                                                muxerAudioTrack = -1
+                                                audioEof = true
+                                            }
+                                        } else {
+                                            muxerAudioTrack = -1
+                                            audioEof = true
+                                        }
                                     }
                                 }
                                 muxer.start()
@@ -965,6 +1019,13 @@ object VideoEnhancementPipeline {
                 colorTransfer = activePipe.outputColorTransfer
             )
 
+            val finalNotice = buildList {
+                activePipe.fallbackNotice?.let { add(it) }
+                if (metadata.hasAudio && writtenAudioSamples == 0) {
+                    add("原影片音軌無法於此裝置轉碼或寫入，輸出檔案不含音訊。")
+                }
+            }.takeIf { it.isNotEmpty() }?.joinToString("\n")
+
             return EnhancementResult(
                 outputFile = outputFile,
                 outputDisplayWidth = dispOutW,
@@ -978,7 +1039,7 @@ object VideoEnhancementPipeline {
                 is10BitOutput = activePipe.is10BitOutput,
                 isHdrOutput = activePipe.isHdrOutput,
                 targetBitrateBps = activePipe.appliedBitrateBps,
-                pipelineNotice = activePipe.fallbackNotice
+                pipelineNotice = finalNotice
             )
         } catch (e: Throwable) {
             try { outputFile.delete() } catch (_: Exception) {}
@@ -1000,7 +1061,7 @@ object VideoEnhancementPipeline {
             try { encoderInputSurface?.release() } catch (_: Exception) {}
             try { rifeRunner?.close() } catch (_: Exception) {}
             try { videoExtractor?.release() } catch (_: Exception) {}
-            try { audioExtractor?.release() } catch (_: Exception) {}
+            try { preparedAudio?.close() } catch (_: Exception) {}
         }
     }
 }

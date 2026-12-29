@@ -1289,11 +1289,13 @@ private fun ResultPreviewCard(
 
             AndroidView(
                 factory = { ctx ->
+                    val targetUri = Uri.fromFile(result.outputFile)
                     VideoView(ctx).apply {
+                        tag = targetUri.toString()
                         val controller = MediaController(ctx)
                         controller.setAnchorView(this)
                         setMediaController(controller)
-                        setVideoURI(Uri.fromFile(result.outputFile))
+                        setVideoURI(targetUri)
                         setOnPreparedListener { mp ->
                             mp.isLooping = true
                             start()
