@@ -5,6 +5,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to GitHub Releases (main only)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,31 +34,49 @@ jobs:
         with:
           gradle-version: "8.8"
 
-      - name: Generate Release Keystore
+      - name: Restore persistent release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          keytool -genkeypair -v \
-            -keystore app/release.keystore \
-            -storepass rifefsr123456 \
-            -keypass rifefsr123456 \
-            -alias rifefsr \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=RifeFSRVideoEnhancer, OU=Mobile, O=RifeFSR, L=Taipei, ST=Taiwan, C=TW"
+          set -euo pipefail
+          if [[ -z "$ANDROID_KEYSTORE_BASE64" ]]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is missing. Configure release signing secrets before building."
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          test -s "$RUNNER_TEMP/release.keystore"
 
       - name: Build Signed Release APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          set -euo pipefail
+          for name in ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::$name is missing. Configure release signing secrets before building."
+              exit 1
+            fi
+          done
           gradle assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk RifeFSRVideoEnhancer-Android.apk
           ls -lh RifeFSRVideoEnhancer-Android.apk
+
+      - name: Remove restored release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
 
       - name: Verify Signed APK
         run: |
           set -euo pipefail
           BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
-          "$BUILD_TOOLS/apksigner" verify --verbose RifeFSRVideoEnhancer-Android.apk
-          unzip -l RifeFSRVideoEnhancer-Android.apk | grep -q "assets/rife_flownet.onnx"
-          unzip -l RifeFSRVideoEnhancer-Android.apk | grep -q "lib/arm64-v8a/libonnxruntime.so"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs RifeFSRVideoEnhancer-Android.apk
+          unzip -Z1 RifeFSRVideoEnhancer-Android.apk > "$RUNNER_TEMP/apk-files.txt"
+          grep -Fx "assets/rife_flownet.onnx" "$RUNNER_TEMP/apk-files.txt"
+          grep -Fx "lib/arm64-v8a/libonnxruntime.so" "$RUNNER_TEMP/apk-files.txt"
 
       - name: Upload APK Workflow Artifact
         uses: actions/upload-artifact@v4
@@ -62,7 +86,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish APK to GitHub Releases
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish == true)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
