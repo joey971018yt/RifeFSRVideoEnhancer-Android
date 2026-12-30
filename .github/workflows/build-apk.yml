@@ -90,6 +90,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1)
           if [ -z "$VERSION_NAME" ]; then
             echo "Failed to parse versionName from app/build.gradle.kts" >&2
@@ -110,6 +111,24 @@ jobs:
           - **安裝方式**：於 Android 8.0+ 裝置直接下載 \`RifeFSRVideoEnhancer-Android.apk\` 點擊安裝即可（已完成 APK v2 簽名，支援 \`arm64-v8a\` 與 \`armeabi-v7a\`）。"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # Never replace an already-published APK with a different signing certificate.
+            existing_assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            if grep -Fxq "RifeFSRVideoEnhancer-Android.apk" <<< "$existing_assets"; then
+              prior_dir=$(mktemp -d "$RUNNER_TEMP/prior-apk.XXXXXX")
+              gh release download "$TAG" --pattern "RifeFSRVideoEnhancer-Android.apk" --dir "$prior_dir"
+              BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+              signing_fingerprints() {
+                "$BUILD_TOOLS/apksigner" verify --print-certs "$1" |
+                  sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' |
+                  LC_ALL=C sort
+              }
+              previous_fingerprint=$(signing_fingerprints "$prior_dir/RifeFSRVideoEnhancer-Android.apk")
+              new_fingerprint=$(signing_fingerprints "RifeFSRVideoEnhancer-Android.apk")
+              if [[ -z "$previous_fingerprint" || "$previous_fingerprint" != "$new_fingerprint" ]]; then
+                echo "::error::Existing release APK uses a different signing certificate. Increment versionName and versionCode for the new stable key; the existing APK was not replaced."
+                exit 1
+              fi
+            fi
             gh release upload "$TAG" RifeFSRVideoEnhancer-Android.apk --clobber
             gh release edit "$TAG" --title "RifeFSRVideoEnhancer Android ${TAG} (.apk)" --notes "$NOTES"
           else
