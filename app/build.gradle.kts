@@ -20,14 +20,26 @@ android {
         }
     }
 
+    // Debug builds keep Android's built-in debug signing. Release builds never fall back to it.
+    val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val releaseStorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+    val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
+    val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+    val releaseSigningValues = listOf(releaseKeystorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
+    val hasReleaseSigning = releaseSigningValues.all { !it.isNullOrBlank() }
+
+    check(releaseSigningValues.all { it.isNullOrBlank() } || hasReleaseSigning) {
+        "Incomplete release signing configuration. Set all four ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and ANDROID_KEY_PASSWORD environment variables."
+    }
+
     signingConfigs {
-        create("release") {
-            val keystoreFile = file("release.keystore")
-            if (keystoreFile.exists()) {
-                storeFile = keystoreFile
-                storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "rifefsr123456"
-                keyAlias = System.getenv("KEY_ALIAS") ?: "rifefsr"
-                keyPassword = System.getenv("KEY_PASSWORD") ?: "rifefsr123456"
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(checkNotNull(releaseKeystorePath))
+                check(storeFile?.isFile == true) { "Configured release keystore file does not exist." }
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
             }
         }
     }
@@ -40,8 +52,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val releaseSign = signingConfigs.findByName("release")
-            signingConfig = if (releaseSign?.storeFile != null) releaseSign else signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 
