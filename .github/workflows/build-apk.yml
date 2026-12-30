@@ -119,8 +119,9 @@ jobs:
               BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
               signing_fingerprints() {
                 "$BUILD_TOOLS/apksigner" verify --print-certs "$1" |
-                  sed -n 's/^Signer #[0-9][0-9]* certificate SHA-256 digest: //p' |
-                  LC_ALL=C sort
+                  sed -nE 's/^(Signer #[0-9]+|V[0-9.]+ Signer( #[0-9]+)?):? certificate SHA-256 digest: ([[:xdigit:]]{64})$/\3/p' |
+                  tr '[:upper:]' '[:lower:]' |
+                  LC_ALL=C sort -u
               }
               previous_fingerprint=$(signing_fingerprints "$prior_dir/RifeFSRVideoEnhancer-Android.apk")
               new_fingerprint=$(signing_fingerprints "RifeFSRVideoEnhancer-Android.apk")
